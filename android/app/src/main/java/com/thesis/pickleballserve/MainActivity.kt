@@ -112,14 +112,8 @@ class MainActivity : AppCompatActivity() {
     private var lastPaddleState: FeedbackEngine.PaddleState? = null
 
     // --- Hands-free start: hold still in the outline, then a spoken countdown. ---
-    private var framingOkSinceMs = 0L
-    private var countdownEndMs = 0L
-    private val autoStartHoldMs = 1000L
-    private val autoStartCountdownMs = 3000L
+    private val countdown = AutoStartCountdown()
     private val autoStartTick = Runnable { tickAutoStart() }
-    private val autoStartGraceMs = 400L
-    private var framingBadSinceMs = 0L
-    private var lastSpokenCount = -1
     /** Set by a manual return to setup; cleared once the player has left the outline. */
     private var autoStartBlocked = false
 
@@ -291,7 +285,7 @@ class MainActivity : AppCompatActivity() {
             when {
                 fullscreen -> setFullscreen(false)
                 // Live -> setup first, so a stray Back on stage never closes the app.
-                screen == Screen.LIVE && showcaseIndex < 0 && replayClip == null ->
+                screen == Screen.LIVE && !showcase.running && replayClip == null ->
                     applyMode(Screen.SETUP)
                 else -> { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
             }
@@ -437,51 +431,42 @@ class MainActivity : AppCompatActivity() {
         binding.startSessionButton.setText(if (modelsReady) R.string.start_now else R.string.setup_waiting_models)
         // A manual return to setup stays put until the player has left the outline once.
         if (framing != null && !framing.ok) autoStartBlocked = false
-        if (framing?.ok == true) maybeStartAutoStart() else if (framingOkSinceMs == 0L) cancelAutoStart()
+        if (framing?.ok == true) maybeStartAutoStart() else if (!countdown.armed) cancelAutoStart()
     }
 
     private fun autoStartAllowed() = screen == Screen.SETUP && !autoStartBlocked && modelsReady && inputRunning && foreground &&
-        !destroyed && showcaseIndex < 0 && replayClip == null
+        !destroyed && !showcase.running && replayClip == null
 
     private fun maybeStartAutoStart() {
-        if (!autoStartAllowed() || framingOkSinceMs != 0L) return
-        framingOkSinceMs = SystemClock.uptimeMillis()
+        if (!autoStartAllowed() || countdown.armed) return
+        countdown.arm(SystemClock.uptimeMillis())
         binding.root.removeCallbacks(autoStartTick)
         binding.root.postDelayed(autoStartTick, 200)
     }
 
-    /** Hold still ~1 s inside the outline, then a 3 s countdown; leaving the outline cancels. */
     private fun tickAutoStart() {
         binding.root.removeCallbacks(autoStartTick)
         if (!autoStartAllowed()) { cancelAutoStart(); return }
-        val now = SystemClock.uptimeMillis()
-        // Grace period: one jittery frame at the outline edge must not reset the countdown.
-        if (lastFraming?.ok != true) {
-            if (framingBadSinceMs == 0L) framingBadSinceMs = now
-            if (now - framingBadSinceMs > autoStartGraceMs) { cancelAutoStart(); return }
-        } else framingBadSinceMs = 0L
-        if (now - framingOkSinceMs < autoStartHoldMs) { binding.root.postDelayed(autoStartTick, 200); return }
-        if (countdownEndMs == 0L) countdownEndMs = now + autoStartCountdownMs
-        val left = ((countdownEndMs - now + 999) / 1000).toInt()
-        if (left <= 0) {
-            cancelAutoStart()
-            applyMode(Screen.LIVE)
-            speakText(getString(R.string.spoken_ready), force = true)
-            return
+        when (val t = countdown.tick(SystemClock.uptimeMillis(), lastFraming?.ok == true)) {
+            AutoStartCountdown.Tick.Cancel -> cancelAutoStart()
+            AutoStartCountdown.Tick.Wait -> binding.root.postDelayed(autoStartTick, 200)
+            AutoStartCountdown.Tick.Go -> {
+                cancelAutoStart()
+                applyMode(Screen.LIVE)
+                speakText(getString(R.string.spoken_ready), force = true)
+            }
+            is AutoStartCountdown.Tick.Count -> {
+                if (t.speak) speakText(t.left.toString(), force = true)
+                setStatus(getString(R.string.hold_still, t.left), "", busy = true)
+                binding.startSessionNote.text = getString(R.string.starting_in, t.left)
+                binding.root.postDelayed(autoStartTick, 200)
+            }
         }
-        if (left != lastSpokenCount) { lastSpokenCount = left; speakText(left.toString(), force = true) }
-        setStatus(getString(R.string.hold_still, left), "", busy = true)
-        binding.startSessionNote.text = getString(R.string.starting_in, left)
-        binding.root.postDelayed(autoStartTick, 200)
     }
 
     private fun cancelAutoStart() {
         binding.root.removeCallbacks(autoStartTick)
-        val wasCounting = countdownEndMs != 0L
-        framingOkSinceMs = 0L
-        framingBadSinceMs = 0L
-        countdownEndMs = 0L
-        lastSpokenCount = -1
+        val wasCounting = countdown.reset()
         binding.startSessionNote.setText(if (autoStartBlocked) R.string.starts_after_step_out else R.string.starts_by_itself)
         if (wasCounting && screen == Screen.SETUP && binding.recoveryButton.visibility != View.VISIBLE) readyStatus()
     }
@@ -723,7 +708,7 @@ class MainActivity : AppCompatActivity() {
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.action_setup -> {
-                    if (screen == Screen.SETUP || showcaseIndex >= 0) showInfo(R.string.setup_title, R.string.setup_body)
+                    if (screen == Screen.SETUP || showcase.running) showInfo(R.string.setup_title, R.string.setup_body)
                     else applyMode(Screen.SETUP)
                     true
                 }
@@ -872,7 +857,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Switch live input cameras without losing the session; research replay keeps its own source. */
     private fun switchCamera(facing: Int) {
-        if (showcaseIndex >= 0) {
+        if (showcase.running) {
             notify("Showcase running — it finishes on its own.", long = false)
             return
         }
@@ -1114,31 +1099,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Showcase demo: recorded serves through the live path, hands-free. ---
-    // One clip per displayable output (corrective, partial, low-confidence), so a
-    // screen recording shows the normal app analyzing and inferring without a player.
-    // Uses the same motion gate, GRU, paddle worker and feedback as the camera.
-    // C002 is the only live-path clip with a measured paddle angle plus substantive
-    // feedback (OPTIMAL in the GPU audit); C005 partial is stable on both backends;
-    // C023 has twice the frames of C014 and stays substantive under both backends
-    // (CPU low-confidence, GPU corrective-uncertain). Live outputs can still vary
-    // slightly run to run with motion-gate timing.
-    private var showcaseQueue: List<String> = emptyList()
-    /** Written on the UI thread, read by the analysis worker. */
-    @Volatile private var showcaseIndex = -1
-    private val showcaseGapMs = 2500L
-    private var showcaseVerdictShown = false
+    // --- Showcase demo: same motion gate, GRU, paddle worker and feedback as the camera. ---
+    private val showcase = ShowcaseRun()
     // Showcase / research paddle config: relaxed spacing (150ms vs 350ms) and an
     // optional full-res contact-window second pass (same detector/rules, bigger
     // pixels). Enabled by the showcase demo or explicitly per replay via the
     // research_relaxed_paddle / research_fullres_paddle intent extras, so the
     // exact demo configuration stays evaluable on all 30 clips.
-    private fun fullresPaddleArmed() = showcaseIndex >= 0 ||
+    private fun fullresPaddleArmed() = showcase.running ||
         researchFullresPaddle
     private val fullresPass = FullResPaddlePass()
 
     private fun startShowcase() {
-        if (showcaseIndex >= 0) {
+        if (showcase.running) {
             notify("Showcase already running.", long = false)
             return
         }
@@ -1146,16 +1119,14 @@ class MainActivity : AppCompatActivity() {
             notify("Models still loading. Try the showcase again in a moment.", long = false)
             return
         }
-        val dir = File(filesDir, "latency_input")
-        val clips = listOf("C002.mp4", "C005.mp4", "C023.mp4").filter { File(dir, it).isFile }
-        if (clips.size < 3) {
+        val clips = ShowcaseRun.available(File(filesDir, "latency_input"))
+        if (clips.size < ShowcaseRun.CLIPS.size) {
             notify("Load C002, C005 and C023 first: Menu › Research tools › Recorded-file latency test › Load clips from phone storage.")
             return
         }
         applyMode(Screen.LIVE)
         stopInput()
-        showcaseQueue = clips
-        showcaseIndex = 0
+        showcase.start(clips)
         inputRunning = true
         binding.root.keepScreenOn = true
         clearCards()
@@ -1164,29 +1135,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun playShowcaseClip() {
         if (!foreground) { finishShowcase(); return }
-        val idx = showcaseIndex
-        if (idx < 0 || idx >= showcaseQueue.size) { finishShowcase(); return }
-        val clipName = showcaseQueue[idx]
+        val idx = showcase.index
+        val clipName = showcase.clip ?: run { finishShowcase(); return }
         binding.replayView.visibility = View.VISIBLE
-        showcaseVerdictShown = false
+        showcase.verdictShown = false
         fullresPass.clipFile = File(File(filesDir, "latency_input"), clipName)
         fullresPass.clear()
         startClipReplay(
             clipName, loop = false, showVideo = true,
-            statusLabel = "Showcase ${idx + 1}/${showcaseQueue.size} · $clipName",
+            statusLabel = "Showcase ${idx + 1}/${showcase.queue.size} · $clipName",
             onFinished = {
                 // Advance on verdict, not on replay end: the full-res pass and
-                // inference land seconds after the replay finishes. Keep the shown
-                // result on screen briefly for the recording, then continue
-                // hands-free. A serve that never completes still advances on timeout.
+                // inference land seconds after the replay finishes.
                 val doneAt = SystemClock.uptimeMillis()
                 fun step() {
-                    if (destroyed || !foreground || showcaseIndex < 0 || showcaseIndex != idx) return
-                    val elapsed = SystemClock.uptimeMillis() - doneAt
-                    if ((showcaseVerdictShown && elapsed >= showcaseGapMs) || elapsed >= 15000) {
+                    if (destroyed || !foreground || !showcase.running || showcase.index != idx) return
+                    if (showcase.readyToAdvance(SystemClock.uptimeMillis() - doneAt)) {
                         analysisExecutor.execute { resetAnalysis() }
-                        showcaseIndex++
-                        if (showcaseIndex < showcaseQueue.size) playShowcaseClip()
+                        if (showcase.advance()) playShowcaseClip()
                         else finishShowcase()
                     } else binding.root.postDelayed({ step() }, 500)
                 }
@@ -1196,9 +1162,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun finishShowcase() {
-        showcaseIndex = -1
-        showcaseQueue = emptyList()
-        showcaseVerdictShown = false
+        showcase.stop()
         fullresPass.clipFile = null
         fullresPass.clear()
         runOnUiThread {
@@ -1315,7 +1279,7 @@ class MainActivity : AppCompatActivity() {
                 if (fullresPaddleArmed()) {
                     fullresPass.clear()
                 }
-                if (showcaseIndex >= 0) Log.i(LATENCY_TAG, "serve_started clip=${showcaseQueue.getOrNull(showcaseIndex)} time=$now")
+                if (showcase.running) Log.i(LATENCY_TAG, "serve_started clip=${showcase.clip} time=$now")
                 shiftDetector?.let { s ->
                     landmarkSample(landmarks)?.let { (hx, bh) -> s.add(hx, bh) }
                 }
@@ -1470,7 +1434,7 @@ class MainActivity : AppCompatActivity() {
         lastRecord = record
         speak(record)
         postUi(generation) {
-            if (showcaseIndex >= 0) showcaseVerdictShown = true
+            if (showcase.running) showcase.verdictShown = true
             lastHipValue = hipValue; lastHipPassed = hipPassed
             lastPaddleAngle = angle; lastPaddleState = paddle
             renderResult(serveCard, prediction?.second, hipCard, paddleCard, cues, generalCue, notes,
@@ -1734,8 +1698,7 @@ class MainActivity : AppCompatActivity() {
             setCue("The attempt was interrupted. Start a new serve when you return.")
         }
         stopInput()
-        showcaseIndex = -1
-        showcaseQueue = emptyList()
+        showcase.stop()
         fullresPass.clipFile = null
         fullresPass.clear()
         binding.replayView.setImageDrawable(null)
