@@ -149,7 +149,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var foreground = false
     @Volatile private var destroyed = false
     @Volatile private var modelsReady = false
-    private var inputRunning = false
+    /** Written on the UI thread, read by the analysis worker. */
+    @Volatile private var inputRunning = false
     private var permissionRequested = false
     private var lastPoseSeenMs = 0L
     private var lastStatusMs = 0L
@@ -161,7 +162,7 @@ class MainActivity : AppCompatActivity() {
     private val serveWindow = ServeWindow(preRollMs = 1000L)
     /** Review clips (memory only). Off for research replays so latency runs stay unchanged. */
     private val clipRecorder = ClipRecorder()
-    private val clipsEnabled get() = intent.getStringExtra(EXTRA_REPLAY_CLIP) == null
+    private val clipsEnabled get() = replayClip == null
     @Volatile private var pendingClip: ServeClip? = null
 
     private var mode = RunMode.ENSEMBLE  // Original GRU selected before Coach C Session 2 release.
@@ -179,7 +180,12 @@ class MainActivity : AppCompatActivity() {
     private var speakResults = true
     private var tts: TextToSpeech? = null
 
-    private val minFramesForInfer = 48
+    // Launch extras (standard launch mode, no onNewIntent): read once, not per frame.
+    private val replayClip: String? by lazy { intent.getStringExtra(EXTRA_REPLAY_CLIP) }
+    private val researchMotionRate by lazy { intent.getBooleanExtra("research_motion_rate", true) }
+    private val researchFullresPaddle by lazy { intent.getBooleanExtra("research_fullres_paddle", false) }
+    private val paddleSpacingMs by lazy { if (intent.getBooleanExtra("research_relaxed_paddle", false)) 150L else 350L }
+    private val lowHoldMsEffective by lazy { intent.getLongExtra("research_low_hold_ms", lowHoldMs) }
 
     // --- Motion gate: buffer only records during an active serve ---
     private var gateActive = false
@@ -227,12 +233,6 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var pendingLanding: Pair<LandingResult, Long>? = null
     @Volatile private var landingRefreshRecord: Int? = null
     private val landingFreshMs = 120_000L
-
-    private val emaAlpha = 0.35f
-    private var emaProbs: FloatArray? = null
-
-    private val confHigh = 0.70f
-    private val confMed = 0.50f
 
     private val requestPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -303,7 +303,7 @@ class MainActivity : AppCompatActivity() {
             when {
                 fullscreen -> setFullscreen(false)
                 // Live -> setup first, so a stray Back on stage never closes the app.
-                screen == Screen.LIVE && showcaseIndex < 0 && intent.getStringExtra(EXTRA_REPLAY_CLIP) == null ->
+                screen == Screen.LIVE && showcaseIndex < 0 && replayClip == null ->
                     applyMode(Screen.SETUP)
                 else -> { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
             }
@@ -325,7 +325,7 @@ class MainActivity : AppCompatActivity() {
         // Every launch opens on the camera setup check (Figure 7.2a); research
         // replays skip it and run the live path directly.
         clearCards()
-        applyMode(if (intent.getStringExtra(EXTRA_REPLAY_CLIP) != null) Screen.LIVE else restoredScreen ?: Screen.SETUP)
+        applyMode(if (replayClip != null) Screen.LIVE else restoredScreen ?: Screen.SETUP)
         paddleExecutor.execute {
             paddleStream = PaddleStream.load(applicationContext)
             if (paddleStream == null) Log.e("MainActivity", "Paddle stream unavailable")
@@ -453,7 +453,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun autoStartAllowed() = screen == Screen.SETUP && !autoStartBlocked && modelsReady && inputRunning && foreground &&
-        !destroyed && showcaseIndex < 0 && intent.getStringExtra(EXTRA_REPLAY_CLIP) == null
+        !destroyed && showcaseIndex < 0 && replayClip == null
 
     private fun maybeStartAutoStart() {
         if (!autoStartAllowed() || framingOkSinceMs != 0L) return
@@ -700,7 +700,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Called only on the analysis worker; UI invalidation happens immediately. */
     private fun resetAnalysis() {
-        serveWindow.clear(); emaProbs = null; gateActive = false; lowMotionSinceMs = 0L
+        serveWindow.clear(); gateActive = false; lowMotionSinceMs = 0L
         refractoryUntilMs = 0L; lastServeEndMs = 0L; lastAngles = null; motionRate.reset()
         motionRing.fill(0f); motionRingIdx = 0; motionRingCount = 0
         idleMean = 0f; idleDev = .02f; lastPoseSeenMs = 0L
@@ -890,7 +890,7 @@ class MainActivity : AppCompatActivity() {
             notify("Showcase running — it finishes on its own.", long = false)
             return
         }
-        if (intent.getStringExtra(EXTRA_REPLAY_CLIP) != null) {
+        if (replayClip != null) {
             cameraFacing = facing
             notify(R.string.camera_switch_note)
             return
@@ -905,11 +905,7 @@ class MainActivity : AppCompatActivity() {
             provider.unbind(*cameraUseCases)
             val epoch = inputEpoch.get()
             val preview = previewUseCase()
-            val analysis = ImageAnalysis.Builder().setTargetResolution(Size(640, 480))
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-            analysis.setAnalyzer(cameraExecutor) { image ->
-                if (foreground && !destroyed && epoch == inputEpoch.get()) analyzeFrame(image) else image.close()
-            }
+            val analysis = analysisUseCase(epoch)
             provider.bindToLifecycle(this, cameraSelector(), preview, analysis)
             cameraUseCases = arrayOf(preview, analysis)
         } catch (e: Exception) {
@@ -936,6 +932,14 @@ class MainActivity : AppCompatActivity() {
     @Suppress("DEPRECATION")
     private fun previewUseCase(): Preview = Preview.Builder().setTargetAspectRatio(AspectRatio.RATIO_4_3).build()
         .also { it.setSurfaceProvider(binding.previewView.surfaceProvider) }
+
+    /** 640x480 latest-frame analysis stream; frames from an old input epoch are dropped. */
+    private fun analysisUseCase(epoch: Long): ImageAnalysis =
+        ImageAnalysis.Builder().setTargetResolution(Size(640, 480))
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+            .also { it.setAnalyzer(cameraExecutor) { image ->
+                if (foreground && !destroyed && epoch == inputEpoch.get()) analyzeFrame(image) else image.close()
+            } }
 
     /** Reads the same strings shown on screen, so the player can stay on court. */
     private fun speak(record: ServeRecord, force: Boolean = false) {
@@ -1003,7 +1007,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startInput() {
         if (!foreground || destroyed || !modelsReady || inputRunning) return
-        val replay = intent.getStringExtra(EXTRA_REPLAY_CLIP)
+        val replay = replayClip
         if (replay == null && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             showPermissionRequired(); return
         }
@@ -1134,7 +1138,8 @@ class MainActivity : AppCompatActivity() {
     // (CPU low-confidence, GPU corrective-uncertain). Live outputs can still vary
     // slightly run to run with motion-gate timing.
     private var showcaseQueue: List<String> = emptyList()
-    private var showcaseIndex = -1
+    /** Written on the UI thread, read by the analysis worker. */
+    @Volatile private var showcaseIndex = -1
     private val showcaseGapMs = 2500L
     private var showcaseVerdictShown = false
     // Showcase / research paddle config: relaxed spacing (150ms vs 350ms) and an
@@ -1143,11 +1148,19 @@ class MainActivity : AppCompatActivity() {
     // research_relaxed_paddle / research_fullres_paddle intent extras, so the
     // exact demo configuration stays evaluable on all 30 clips.
     private fun fullresPaddleArmed() = showcaseIndex >= 0 ||
-        intent.getBooleanExtra("research_fullres_paddle", false)
+        researchFullresPaddle
     private var showcaseClipFile: File? = null
     private val showcaseSrcQueue = java.util.concurrent.ConcurrentLinkedQueue<Int>()
     private val showcaseUsableSrc = ArrayList<Int>()
     private val showcaseUsableWrist = ArrayList<PointF>()
+
+    private fun clearShowcaseRecords() {
+        showcaseSrcQueue.clear()
+        synchronized(showcaseUsableSrc) {
+            showcaseUsableSrc.clear()
+            showcaseUsableWrist.clear()
+        }
+    }
 
     private fun startShowcase() {
         if (showcaseIndex >= 0) {
@@ -1182,11 +1195,7 @@ class MainActivity : AppCompatActivity() {
         binding.replayView.visibility = View.VISIBLE
         showcaseVerdictShown = false
         showcaseClipFile = File(File(filesDir, "latency_input"), clipName)
-        showcaseSrcQueue.clear()
-        synchronized(showcaseUsableSrc) {
-            showcaseUsableSrc.clear()
-            showcaseUsableWrist.clear()
-        }
+        clearShowcaseRecords()
         startClipReplay(
             clipName, loop = false, showVideo = true,
             statusLabel = "Showcase ${idx + 1}/${showcaseQueue.size} · $clipName",
@@ -1216,11 +1225,7 @@ class MainActivity : AppCompatActivity() {
         showcaseQueue = emptyList()
         showcaseVerdictShown = false
         showcaseClipFile = null
-        showcaseSrcQueue.clear()
-        synchronized(showcaseUsableSrc) {
-            showcaseUsableSrc.clear()
-            showcaseUsableWrist.clear()
-        }
+        clearShowcaseRecords()
         runOnUiThread {
             if (destroyed) return@runOnUiThread
             binding.replayView.setImageDrawable(null)
@@ -1239,16 +1244,12 @@ class MainActivity : AppCompatActivity() {
             try {
                 val provider = future.get().also { cameraProvider = it }
                 val preview = previewUseCase()
-                val analysis = ImageAnalysis.Builder().setTargetResolution(Size(640, 480))
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+                val analysis = analysisUseCase(epoch)
                 cameraExecutor.execute {
                     if (!foreground || epoch != inputEpoch.get()) return@execute
                     val pipeline = createPose(epoch).also { posePipeline = it }
                     if (!pipeline.start(applicationContext)) return@execute
                     postUi { readyStatus() }
-                }
-                analysis.setAnalyzer(cameraExecutor) { image ->
-                    if (foreground && epoch == inputEpoch.get()) analyzeFrame(image) else image.close()
                 }
                 provider.unbind(*cameraUseCases)
                 provider.bindToLifecycle(this, cameraSelector(), preview, analysis)
@@ -1297,7 +1298,7 @@ class MainActivity : AppCompatActivity() {
         val showcaseSrcIdx = if (fullresPaddleArmed() && realFrame) showcaseSrcQueue.poll() else null
         val feats = JointAngles.fromLandmarks(landmarks) ?: return
         val displacement = computeMotion(feats)
-        val motion = if (intent.getBooleanExtra("research_motion_rate", true))
+        val motion = if (researchMotionRate)
             motionRate.update(displacement, timestampMs) else smoothMotion(displacement)
         val now = SystemClock.uptimeMillis()
         if (realFrame) {
@@ -1314,8 +1315,7 @@ class MainActivity : AppCompatActivity() {
         // Setup check: pose drives the framing guide only. Idle stats still adapt so
         // the first live serve triggers against this person's standing noise.
         if (!sessionLive) {
-            idleMean += 0.1f * (motion - idleMean)
-            idleDev += 0.1f * (abs(motion - idleMean) - idleDev)
+            adaptIdle(motion, 0.1f)
             return
         }
         if (realFrame && clipsEnabled && bitmap != null) clipRecorder.offer(bitmap, landmarks, timestampMs)
@@ -1336,16 +1336,11 @@ class MainActivity : AppCompatActivity() {
                 paddleFailed = false
                 serveWindow.begin()
                 clipRecorder.begin()
-                emaProbs = null
                 shiftDetector?.clear()
                 paddleStream?.clear()
                 // New usable-frame sequence: reset the full-res pass records with it.
                 if (fullresPaddleArmed()) {
-                    showcaseSrcQueue.clear()
-                    synchronized(showcaseUsableSrc) {
-                        showcaseUsableSrc.clear()
-                        showcaseUsableWrist.clear()
-                    }
+                    clearShowcaseRecords()
                 }
                 if (showcaseIndex >= 0) Log.i(LATENCY_TAG, "serve_started clip=${showcaseQueue.getOrNull(showcaseIndex)} time=$now")
                 shiftDetector?.let { s ->
@@ -1359,8 +1354,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 // absorb standing noise (and any recovery swing during refractory)
                 // BEFORE comparing — the triggering frame itself never updates stats
-                idleMean += 0.1f * (motion - idleMean)
-                idleDev += 0.1f * (abs(motion - idleMean) - idleDev)
+                adaptIdle(motion, 0.1f)
                 // The last result's status stays up until the next serve starts.
             }
             return
@@ -1379,8 +1373,7 @@ class MainActivity : AppCompatActivity() {
             if (lowMotionSinceMs == 0L) lowMotionSinceMs = now
             // already at resting level: keep adapting idle stats so a moved/
             // repositioned standing pose can't hold the gate open
-            idleMean += 0.05f * (motion - idleMean)
-            idleDev += 0.05f * (abs(motion - idleMean) - idleDev)
+            adaptIdle(motion, 0.05f)
         } else {
             lowMotionSinceMs = 0L
         }
@@ -1391,7 +1384,7 @@ class MainActivity : AppCompatActivity() {
 
         val frames = serveWindow.size
 
-        val ended = (lowMotionSinceMs != 0L && now - lowMotionSinceMs >= intent.getLongExtra("research_low_hold_ms", lowHoldMs)) ||
+        val ended = (lowMotionSinceMs != 0L && now - lowMotionSinceMs >= lowHoldMsEffective) ||
             now - serveStartMs >= maxActiveMs
         if (ended) {
             lastServeEndMs = now
@@ -1400,10 +1393,10 @@ class MainActivity : AppCompatActivity() {
             val drainMs = awaitPaddleQuiescence(paddleQuiesceMs)
             // Showcase-only full-res paddle second pass (same model/rules, bigger
             // pixels): re-detects the contact window when the live worker missed it.
-            if (showcaseIndex >= 0 || intent.getBooleanExtra("research_fullres_paddle", false)) showcaseFullResPaddle()
+            if (fullresPaddleArmed()) showcaseFullResPaddle()
             val inferStart = SystemClock.uptimeMillis()
             // Serve ended: one final inference, then reset gate (labels stay visible)
-            val finalPrediction = if (frames >= finalMinFrames) runInference(frames, finalResult = true) else null
+            val finalPrediction = if (frames >= finalMinFrames) runInference() else null
             val inferDone = SystemClock.uptimeMillis()
             Log.i(LATENCY_TAG, "serve_ended " +
                 "start=$serveStartMs peak=$lastMotionPeakMs end=$now frames=$frames " +
@@ -1420,14 +1413,16 @@ class MainActivity : AppCompatActivity() {
             refractoryUntilMs = now + refractoryMs
             serveWindow.clear()
             paddleExecutor.queue.clear()
-            emaProbs = null
             shiftDetector?.clear()
             paddleStream?.clear()
             return
         }
+    }
 
-        // Run the unchanged ensemble only at serve end; intermediate inference
-        // competes with pose acquisition and changes no final feedback decision.
+    /** EMA of standing pose noise; the start/end thresholds are derived from it. */
+    private fun adaptIdle(motion: Float, rate: Float) {
+        idleMean += rate * (motion - idleMean)
+        idleDev += rate * (abs(motion - idleMean) - idleDev)
     }
 
     /** Start trigger: comfortably above measured idle noise. */
@@ -1456,7 +1451,7 @@ class MainActivity : AppCompatActivity() {
         val stream = paddleStream.takeUnless { paddleFailed }
         val angle = stream?.computeForFeedback()
         val paddle = stream?.let { FeedbackEngine.paddleState(angle, it.low, it.high, it.directionValidated) }
-        val independentMechanics = intent.getBooleanExtra("research_motion_rate", true) &&
+        val independentMechanics = researchMotionRate &&
             serveWindow.size >= finalMinFrames && serveWindow.durationMs >= 1500L
         // A landing scanned while this serve was being analyzed attaches now;
         // anything older already expired inside consumePendingLanding.
@@ -1526,7 +1521,7 @@ class MainActivity : AppCompatActivity() {
                 pill = if (partial) Pill.PARTIAL else Pill.GOOD)
             binding.root.announceForAccessibility("$titleText. $bodyText")
             binding.root.performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM)
-            if (intent.hasExtra(EXTRA_REPLAY_CLIP)) Log.i("FeedbackOutput", org.json.JSONObject()
+            if (replayClip != null) Log.i("FeedbackOutput", org.json.JSONObject()
                 .put("status", result?.status?.name).put("text", bodyText).toString())
             val shown = SystemClock.uptimeMillis()
             if (endMs != 0L) Log.i(LATENCY_TAG, "feedback_shown shown=$shown end_to_shown=${shown-endMs}ms peak_to_shown=${shown-peakMs}ms serve_total=${shown-startMs}ms")
@@ -1619,14 +1614,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Hand a frame to the paddle worker. Detection costs ~600ms and must not block
-     * the pose callback, so it is queued to a single-thread executor; the queue is
-     * bounded and drops the oldest sample when paddle falls behind.
-     *
-     * bitmap == null keeps wrist-speed bookkeeping only (contactFrame is derived
-     * from it) and stays on this thread — it is sub-microsecond.
-     */
-    /**
      * Showcase-only second paddle pass: when the live worker measured nothing,
      * re-decode the contact window at source resolution and run the same detector
      * through PaddleStream.addWindow, so the angles land in the verdict's window.
@@ -1639,7 +1626,7 @@ class MainActivity : AppCompatActivity() {
         if (paddleFailed) return
         if (stream.computeForFeedback() != null) return
         val file = showcaseClipFile?.takeIf { it.isFile }
-            ?: intent.getStringExtra(EXTRA_REPLAY_CLIP)?.let {
+            ?: replayClip?.let {
                 File(File(filesDir, "latency_input"), File(it).name).canonicalFile
             }?.takeIf {
                 it.parentFile == File(filesDir, "latency_input").canonicalFile && it.isFile
@@ -1687,6 +1674,14 @@ class MainActivity : AppCompatActivity() {
         Log.i(LATENCY_TAG, "showcase_paddle_pass2 contact=$contact window=${frames.size} measured=$measured ms=${SystemClock.uptimeMillis() - start}")
     }
 
+    /**
+     * Hand a frame to the paddle worker. Detection costs ~600ms and must not block
+     * the pose callback, so it is queued to a single-thread executor; the queue is
+     * bounded and drops the oldest sample when paddle falls behind.
+     *
+     * bitmap == null keeps wrist-speed bookkeeping only (contactFrame is derived
+     * from it) and stays on this thread — it is sub-microsecond.
+     */
     private fun addPaddleSample(landmarks: Array<PointF>, bitmap: Bitmap?, showcaseSrcIdx: Int? = null) {
         if (paddleFailed) return
         val stream = paddleStream ?: return
@@ -1704,9 +1699,8 @@ class MainActivity : AppCompatActivity() {
         // paddle over the full-res pass but cost availability (27 -> 18 outputs on
         // the full set; 9/10 recovered at 350ms), so both showcase and normal live
         // use 350ms. research_relaxed_paddle keeps the 150ms arm reproducible.
-        val spacingMs = if (intent.getBooleanExtra("research_relaxed_paddle", false)) 150L else 350L
         val permit = bitmap != null && (!posePriority ||
-            (now-lastPaddleSubmitMs >= spacingMs && paddleExecutor.activeCount == 0 && !paddleBusy.get()))
+            (now-lastPaddleSubmitMs >= paddleSpacingMs && paddleExecutor.activeCount == 0 && !paddleBusy.get()))
         if (bitmap != null && !permit) paddleThrottled++
         val sample = stream.prepare(landmarks[RIGHT_WRIST].x, landmarks[RIGHT_WRIST].y, permit)
         if (sample == null || bitmap == null) return
@@ -1784,7 +1778,8 @@ class MainActivity : AppCompatActivity() {
         return acc / motionRingCount
     }
 
-    private fun runInference(validFrames: Int, finalResult: Boolean = false): Pair<String, Float>? {
+    /** One final classification of the serve window (GRU, plus kNN in HYBRID mode). */
+    private fun runInference(): Pair<String, Float>? {
         val g = gru ?: return null
         lastProbs = null
         lastInferenceFailed = false
@@ -1793,31 +1788,12 @@ class MainActivity : AppCompatActivity() {
         val inputFrames = sampled.validFrames
         try {
             val gruProbs = g.infer(window, validFrames = inputFrames)
-
-            val knnProbs = when {
-                mode == RunMode.HYBRID && knn != null -> {
-                    val knnFeats = TimingFeatures.fromFlatWindow(
-                        flattenWindow(window), inputFrames
-                    )
-                    knn!!.predictProba(knnFeats)
-                }
-                else -> null
-            }
+            val k = knn
+            val knnProbs = if (mode == RunMode.HYBRID && k != null)
+                k.predictProba(TimingFeatures.fromFlatWindow(flattenWindow(window), inputFrames)) else null
             val combined = HybridPrediction.combine(gruProbs, knnProbs)
-
-            // EMA smoothing
-            val prev = emaProbs
-            val smoothed = if (finalResult || prev == null || prev.size != combined.size) {
-                combined.copyOf()
-            } else {
-                FloatArray(combined.size) { i ->
-                    emaAlpha * combined[i] + (1 - emaAlpha) * prev[i]
-                }
-            }
-            emaProbs = smoothed
-            // Shown with the result by updateFeedback (final inference only, so
-            // smoothed == combined here and the bars match the reported class).
-            lastProbs = smoothed.copyOf()
+            // Shown with the result by updateFeedback, so the bars match the reported class.
+            lastProbs = combined.copyOf()
             return g.predict(combined)
         } catch (e: Throwable) {
             Log.e("MainActivity", "Inference failed", e)
@@ -1884,11 +1860,7 @@ class MainActivity : AppCompatActivity() {
         showcaseIndex = -1
         showcaseQueue = emptyList()
         showcaseClipFile = null
-        showcaseSrcQueue.clear()
-        synchronized(showcaseUsableSrc) {
-            showcaseUsableSrc.clear()
-            showcaseUsableWrist.clear()
-        }
+        clearShowcaseRecords()
         binding.replayView.setImageDrawable(null)
         binding.replayView.visibility = View.GONE
         setStatus(getString(R.string.paused), "")
