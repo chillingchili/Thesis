@@ -11,14 +11,16 @@ android {
         applicationId = "com.thesis.pickleballserve"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1-thesis"
+        versionCode = 3
+        versionName = "1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            // shortcut: debug keystore so the GitHub APK installs over dev builds; use a real upload key before any store release.
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
